@@ -3,28 +3,42 @@ name: Manage pull request milestone
 on:
   pull_request:
     types: [opened, reopened, closed]
-  # Dependabot pull_request workflows receive a read-only token.
-  pull_request_target:
-    types: [opened, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Same-repository Dependabot PR number
+        required: true
+        type: string
+      repair_action:
+        description: Assign only if unset, or explicitly remove a milestone
+        required: true
+        type: choice
+        options:
+          - assign
+          - remove
+      expected_milestone:
+        description: Required for removal; must match the PR's current milestone number
+        required: false
+        type: string
 
+concurrency:
+  group: milestone-${{ github.event.pull_request.number || inputs.pr_number }}
+  queue: max
+
+# Dependabot-triggered runs get a read-only token unless permissions are declared explicitly.
 permissions:
   issues: write
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   manage-milestone:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
-      ((github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login != 'dependabot[bot]') ||
-      (github.event_name == 'pull_request_target' &&
-      github.event.pull_request.user.login == 'dependabot[bot]')) &&
       (((github.event.action == 'opened' ||
       github.event.action == 'reopened') &&
       github.event.pull_request.milestone == null) ||
       (github.event.action == 'closed' &&
-      github.event.pull_request.merged == false &&
-      github.event.pull_request.milestone != null))
+      github.event.pull_request.merged == false))
     runs-on: ubuntu-latest
     steps:
       - name: Assign latest open milestone
@@ -35,13 +49,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          current_milestone=$(gh api \
+          pr=$(gh api \
             -H "X-GitHub-Api-Version: 2026-03-10" \
-            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}" \
-            --jq '.milestone.number // empty')
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          state=$(jq -r '.state' <<< "${pr}")
+          current_milestone=$(jq -r '.milestone.number // empty' <<< "${pr}")
 
-          if [[ -n "${current_milestone}" ]]; then
-            echo "PR #${PR_NUMBER} already has milestone #${current_milestone}."
+          if [[ "${state}" != "open" || -n "${current_milestone}" ]]; then
+            echo "PR #${PR_NUMBER} is not open or already has a milestone; leaving it unchanged."
             exit 0
           fi
 
@@ -67,8 +82,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          CLOSED_MILESTONE: ${{ github.event.pull_request.milestone.number }}
         run: |
           set -euo pipefail
+
+          pr=$(gh api \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          state=$(jq -r '.state' <<< "${pr}")
+          merged=$(jq -r '.merged' <<< "${pr}")
+          current_milestone=$(jq -r '.milestone.number // empty' <<< "${pr}")
+          if [[ "${state}" != "closed" || "${merged}" != "false" ||
+                -z "${current_milestone}" ]]; then
+            echo "PR #${PR_NUMBER} is not closed and unmerged with a milestone; leaving it unchanged."
+            exit 0
+          fi
+
+          if [[ -z "${CLOSED_MILESTONE}" || "${current_milestone}" != "${CLOSED_MILESTONE}" ]]; then
+            echo "::warning::PR #${PR_NUMBER} milestone changed after closing; leaving it unchanged."
+            exit 0
+          fi
 
           gh api --method PATCH \
             -H "X-GitHub-Api-Version: 2026-03-10" \
@@ -76,3 +109,128 @@ jobs:
             --input - <<< '{"milestone":null}'
 
           echo "Removed milestone from unmerged PR #${PR_NUMBER}."
+
+  repair-milestone:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR and repair milestone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REPAIR_ACTION: ${{ inputs.repair_action }}
+          EXPECTED_MILESTONE: ${{ inputs.expected_milestone }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]]; then
+            echo "Repair must run from the exact default branch ref."
+            exit 1
+          fi
+
+          if [[ ! "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "PR number must be a positive integer."
+            exit 1
+          fi
+
+          if [[ "${REPAIR_ACTION}" != "assign" && "${REPAIR_ACTION}" != "remove" ]]; then
+            echo "Repair action must be assign or remove."
+            exit 1
+          fi
+
+          pr=$(gh api \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          author=$(jq -r '.user.login // empty' <<< "${pr}")
+          head_repository=$(jq -r '.head.repo.full_name // empty' <<< "${pr}")
+          state=$(jq -r '.state' <<< "${pr}")
+          merged=$(jq -r '.merged' <<< "${pr}")
+          current_milestone=$(jq -r '.milestone.number // empty' <<< "${pr}")
+
+          if [[ "${author}" != "dependabot[bot]" ||
+                "${head_repository}" != "${GITHUB_REPOSITORY}" ]]; then
+            echo "Target must be a same-repository Dependabot PR."
+            exit 1
+          fi
+
+          if [[ "${REPAIR_ACTION}" == "assign" ]]; then
+            if [[ "${state}" != "open" ]]; then
+              echo "Assignment is only allowed for an open PR."
+              exit 1
+            fi
+
+            if [[ -n "${current_milestone}" ]]; then
+              echo "PR #${PR_NUMBER} already has milestone #${current_milestone}; leaving it unchanged."
+              exit 0
+            fi
+
+            latest_milestone=$(gh api --paginate \
+              -H "X-GitHub-Api-Version: 2026-03-10" \
+              "repos/${GITHUB_REPOSITORY}/milestones?state=open&per_page=100" \
+              --jq '.[].number' | sort -n | tail -n 1)
+
+            if [[ -z "${latest_milestone}" ]]; then
+              echo "No open milestones are available."
+              exit 0
+            fi
+
+            # Re-read immediately before writing so changed PR state or milestones are preserved.
+            pr=$(gh api \
+              -H "X-GitHub-Api-Version: 2026-03-10" \
+              "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+            state=$(jq -r '.state' <<< "${pr}")
+            current_milestone=$(jq -r '.milestone.number // empty' <<< "${pr}")
+            if [[ "${state}" != "open" ]]; then
+              echo "PR #${PR_NUMBER} is no longer open."
+              exit 1
+            fi
+            if [[ -n "${current_milestone}" ]]; then
+              echo "PR #${PR_NUMBER} now has milestone #${current_milestone}; leaving it unchanged."
+              exit 0
+            fi
+
+            gh api --method PATCH \
+              -H "X-GitHub-Api-Version: 2026-03-10" \
+              "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}" \
+              -F milestone="${latest_milestone}"
+
+            echo "Assigned milestone #${latest_milestone} to PR #${PR_NUMBER}."
+            exit 0
+          fi
+
+          if [[ "${state}" != "closed" || "${merged}" != "false" ]]; then
+            echo "Removal is only allowed for a closed, unmerged PR."
+            exit 1
+          fi
+
+          if [[ ! "${EXPECTED_MILESTONE}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "A positive expected_milestone number is required for removal."
+            exit 1
+          fi
+
+          if [[ "${current_milestone}" != "${EXPECTED_MILESTONE}" ]]; then
+            echo "Current milestone does not match expected_milestone; leaving it unchanged."
+            exit 1
+          fi
+
+          pr=$(gh api \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          state=$(jq -r '.state' <<< "${pr}")
+          merged=$(jq -r '.merged' <<< "${pr}")
+          current_milestone=$(jq -r '.milestone.number // empty' <<< "${pr}")
+          if [[ "${state}" != "closed" || "${merged}" != "false" ||
+                "${current_milestone}" != "${EXPECTED_MILESTONE}" ]]; then
+            echo "PR state or milestone changed; leaving it unchanged."
+            exit 1
+          fi
+
+          gh api --method PATCH \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}" \
+            --input - <<< '{"milestone":null}'
+
+          echo "Removed confirmed milestone #${EXPECTED_MILESTONE} from unmerged PR #${PR_NUMBER}."
