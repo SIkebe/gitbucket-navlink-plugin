@@ -28,7 +28,7 @@ concurrency:
 # Dependabot-triggered runs get a read-only token unless permissions are declared explicitly.
 permissions:
   issues: write
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   manage-milestone:
