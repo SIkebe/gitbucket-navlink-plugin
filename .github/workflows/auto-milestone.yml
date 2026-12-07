@@ -82,6 +82,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          CLOSED_MILESTONE: ${{ github.event.pull_request.milestone.number }}
         run: |
           set -euo pipefail
 
@@ -94,6 +95,11 @@ jobs:
           if [[ "${state}" != "closed" || "${merged}" != "false" ||
                 -z "${current_milestone}" ]]; then
             echo "PR #${PR_NUMBER} is not closed and unmerged with a milestone; leaving it unchanged."
+            exit 0
+          fi
+
+          if [[ -z "${CLOSED_MILESTONE}" || "${current_milestone}" != "${CLOSED_MILESTONE}" ]]; then
+            echo "::warning::PR #${PR_NUMBER} milestone changed after closing; leaving it unchanged."
             exit 0
           fi
 
