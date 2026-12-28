@@ -27,7 +27,7 @@ jobs:
       run: sbt assembly
 
     - name: Create Release
-      uses: softprops/action-gh-release@v3.1.0
+      uses: softprops/action-gh-release@v3.1.1
       with:
         name: ${{ github.ref_name }}
         generate_release_notes: true
